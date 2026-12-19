@@ -728,6 +728,25 @@ private fun ChatScreenContent(
             onDismiss = { imagePreview = null },
         )
     }
+    // A preview belongs to the chat it was written in; switching chats closes it.
+    LaunchedEffect(state.sessionId) {
+        if (state.promptImprovement != null) viewModel.dismissPromptImprovement()
+    }
+    // A rewrite is preview-only: the sheet hands the text back and the composer
+    // decides, so rejecting it leaves the draft untouched.
+    state.promptImprovement?.let { preview ->
+        com.androidharness.app.ui.chat.components.PromptImprovementSheet(
+            preview = preview,
+            onAccept = {
+                viewModel.acceptPromptImprovement()?.let { improved ->
+                    setComposerText(improved)
+                    viewModel.saveDraft(improved, immediate = true)
+                }
+            },
+            onRetry = viewModel::retryPromptImprovement,
+            onDismiss = viewModel::dismissPromptImprovement,
+        )
+    }
     LaunchedEffect(showChatSources) {
         if (!showChatSources) return@LaunchedEffect
         chatSources = null
@@ -1495,7 +1514,7 @@ private fun ChatScreenContent(
                         voiceController.startGroqRecording(locked = pendingLockedRecord, autoSilenceTimeoutMs = silenceMs) {
                             val base = composerText
                             // Silence fired in controller: transcribe then auto-send if still enabled.
-                            voiceController.stopAndTranscribeGroq(model = state.groqWhisperModel) { transcribed ->
+                            voiceController.stopAndTranscribeGroq(model = state.groqWhisperModel, providerId = state.voiceEngine) { transcribed ->
                                 if (transcribed.isBlank() || isPunctuationOnly(transcribed)) {
                                     setComposerText(base)
                                 } else if (state.voiceAutoSend && !state.busy && !autoSendSuppressed) {
@@ -1536,6 +1555,8 @@ private fun ChatScreenContent(
     LaunchedEffect(voiceController.errorMessage) {
         voiceController.errorMessage?.let {
             Toast.makeText(toastContext, it, Toast.LENGTH_SHORT).show()
+            // Clear it so the same problem is reported again on the next tap.
+            voiceController.consumeError()
         }
     }
 
@@ -3014,6 +3035,9 @@ private fun ChatScreenContent(
                     onAttachImage = { galleryLauncher.launch(androidx.activity.result.PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
                     onAttachFile = { fileLauncher.launch("*/*") },
                     onLiveMode = startLive,
+                    onImprovePrompt = if (state.promptImprovement == null && globalSettings.promptImproveEnabled) {
+                        { viewModel.improvePrompt(composerText) }
+                    } else null,
                     voiceEngine = state.voiceEngine,
                     groqRecordState = voiceController.groqRecordState,
                     recordingDurationMs = voiceController.recordingDurationMs,
@@ -3098,6 +3122,7 @@ private fun ChatScreenContent(
                     onStopAndTranscribeGroq = {
                         voiceController.stopAndTranscribeGroq(
                             model = state.groqWhisperModel,
+                            providerId = state.voiceEngine,
                         ) { transcribed ->
                             if (transcribed.isBlank() || isPunctuationOnly(transcribed)) {
                                 setComposerText(composerText)
