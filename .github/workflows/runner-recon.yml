@@ -1,0 +1,406 @@
+name: Runner Recon
+
+# Read-only reconnaissance of the GitHub-hosted Ubuntu runner.
+# Manual trigger only. Installs no packages, modifies no source files,
+# deploys nothing. Everything is printed to the job log (and the job summary).
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runner-recon
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  recon:
+    name: Ubuntu runner reconnaissance
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Initialize report
+        run: |
+          export LC_ALL=C
+          cat > "$RUNNER_TEMP/recon-lib.sh" <<'LIB'
+          sec()  { printf '\n## %s\n\n' "$1" >> "$REPORT"; }
+          sub()  { printf '\n### %s\n\n' "$1" >> "$REPORT"; }
+          kv()   { printf -- '- **%s:** %s\n' "$1" "$2" >> "$REPORT"; }
+          code() { printf '\n```text\n%s\n```\n' "$1" >> "$REPORT"; }
+          first_line() { head -1 | sed 's/[[:space:]]*$//'; }
+          to_gib() { awk -v k="$1" 'BEGIN{printf "%.2f GiB", k/1048576}'; }
+          LIB
+          {
+            echo "REPORT=$RUNNER_TEMP/runner-recon.md"
+            echo "LIB=$RUNNER_TEMP/recon-lib.sh"
+          } >> "$GITHUB_ENV"
+          {
+            echo "# GitHub-hosted Ubuntu runner reconnaissance"
+            echo
+            echo "- **Repository:** \`${GITHUB_REPOSITORY}\`"
+            echo "- **Workflow / job:** ${GITHUB_WORKFLOW} / ${GITHUB_JOB}"
+            echo "- **Trigger:** ${GITHUB_EVENT_NAME} on ref \`${GITHUB_REF}\` (${GITHUB_SHA:0:12})"
+            echo "- **Runner:** ${RUNNER_NAME} (${RUNNER_OS}, ${RUNNER_ARCH})"
+            echo "- **Started (UTC):** $(date -u '+%Y-%m-%d %H:%M:%S')"
+            echo "- **Scope:** read-only inspection. No packages installed, no source files modified, nothing deployed."
+          } > "$RUNNER_TEMP/runner-recon.md"
+
+      - name: Hardware
+        run: |
+          set +e
+          export LC_ALL=C
+          source "$LIB"
+          sec "Hardware"
+
+          cpu_model="$(lscpu | awk -F': +' '/^Model name:/{print $2; exit}')"
+          [ -n "$cpu_model" ] || cpu_model="$(awk -F': ' '/^model name/{print $2; exit}' /proc/cpuinfo)"
+          topology="$(lscpu | awk -F': +' '
+            /^CPU\(s\):/{n=$2}
+            /^Socket\(s\):/{s=$2}
+            /^Core\(s\) per socket:/{c=$2}
+            /^Thread\(s\) per core:/{t=$2}
+            END{printf "%s logical CPUs, %s physical cores (%s sockets x %s cores/socket), %s threads per core", n, c*s, s, c, t}')"
+
+          kv "CPU model" "${cpu_model:-unknown}"
+          kv "Architecture" "$(uname -m)"
+          kv "Available CPU cores (nproc)" "$(nproc)"
+          kv "CPU topology" "$topology"
+
+          read -r mem_total mem_avail < <(awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END{print t, a}' /proc/meminfo)
+          mem_used=$(( mem_total - mem_avail ))
+          kv "RAM total" "$(to_gib "$mem_total")"
+          kv "RAM available" "$(to_gib "$mem_avail")"
+          kv "RAM used (total - available)" "$(to_gib "$mem_used")"
+          kv "Swap" "$(free -h | awk '/^Swap:/{print $2 " total, " $3 " used, " $4 " free"}')"
+
+          sub "free -h"
+          code "$(free -h)"
+
+          for target in / "$RUNNER_TEMP" "$GITHUB_WORKSPACE"; do
+            [ -d "$target" ] || continue
+            kv "Disk $target" "$(df -h "$target" | awk 'NR==2{print "total " $2 ", used " $3 " (" $5 " used), available " $4 ", mounted on " $6}')"
+          done
+
+          sub "df -h"
+          code "$(df -h -x tmpfs -x devtmpfs 2>/dev/null | head -15)"
+
+          sub "Block devices (lsblk)"
+          code "$(lsblk -o NAME,SIZE,TYPE,MOUNTPOINT 2>/dev/null | head -15 || echo 'lsblk unavailable')"
+
+          flags="$(awk -F': ' '/^flags/{print $2; exit}' /proc/cpuinfo)"
+          virt=""
+          for f in vmx svm hypervisor; do
+            if printf '%s\n' "$flags" | tr ' ' '\n' | grep -qx "$f"; then virt="$virt $f"; fi
+          done
+          kv "CPU virtualization / hypervisor flags" "${virt:-none detected}"
+          if command -v systemd-detect-virt >/dev/null 2>&1; then
+            kv "systemd-detect-virt" "$(systemd-detect-virt 2>/dev/null || echo none)"
+          fi
+          if [ -e /dev/kvm ]; then
+            kv "/dev/kvm (nested virtualization)" "present: $(ls -l /dev/kvm | awk '{print $1, $3, $4}')"
+          else
+            kv "/dev/kvm (nested virtualization)" "not present"
+          fi
+          kv "Virtualization note" "'vmx' (Intel VT-x) / 'svm' (AMD-V) flags mean the CPU supports hardware virtualization; 'hypervisor' means this runner is itself a VM. /dev/kvm decides whether nested VMs or hardware-accelerated emulators can run."
+
+      - name: Operating system
+        run: |
+          set +e
+          export LC_ALL=C
+          source "$LIB"
+          sec "Operating system"
+
+          # shellcheck disable=SC1091
+          . /etc/os-release 2>/dev/null
+          kv "Ubuntu version" "${PRETTY_NAME:-unknown}"
+          kv "Release / codename" "${VERSION:-unknown} (${VERSION_CODENAME:-unknown})"
+          kv "Kernel version" "$(uname -r)"
+          kv "Kernel build" "$(uname -a)"
+          kv "System architecture" "$(uname -m)"
+          kv "DPKG architecture" "$(dpkg --print-architecture 2>/dev/null || echo unknown)"
+
+          if command -v lsb_release >/dev/null 2>&1; then
+            sub "lsb_release -a"
+            code "$(lsb_release -a 2>&1)"
+          fi
+          sub "/etc/os-release"
+          code "$(cat /etc/os-release)"
+
+      - name: Development environment
+        run: |
+          set +e
+          export LC_ALL=C
+          source "$LIB"
+          sec "Development environment"
+
+          if command -v java >/dev/null 2>&1; then
+            kv "Java version" "$(java -version 2>&1 | first_line)"
+            kv "Java binary" "$(command -v java)"
+          else
+            kv "Java" "not found"
+          fi
+          if command -v javac >/dev/null 2>&1; then
+            kv "JDK compiler (javac)" "$(javac -version 2>&1 | first_line)"
+          else
+            kv "JDK compiler (javac)" "not found"
+          fi
+          kv "JAVA_HOME" "${JAVA_HOME:-unset}"
+          kv "Installed JDKs" "$(ls -1 /usr/lib/jvm 2>/dev/null | tr '\n' ' ' | sed 's/ *$//' || echo none)"
+
+          if command -v gradle >/dev/null 2>&1; then
+            kv "Gradle" "$(gradle --version 2>/dev/null | awk '/^Gradle /{print; exit}')"
+            kv "Gradle binary" "$(command -v gradle)"
+          else
+            kv "Gradle" "not on PATH"
+          fi
+          kv "Gradle installations under SDKMAN" "$(ls -1 /usr/local/sdkman/candidates/gradle 2>/dev/null | tr '\n' ' ' | sed 's/ *$//' || echo none)"
+
+          kv "Python" "$(python3 --version 2>&1 | first_line)"
+          kv "Python binary" "$(command -v python3)"
+          kv "pip" "$(pip3 --version 2>&1 | first_line)"
+          kv "Python venv module" "$(python3 -c 'import venv; print("available")' 2>&1 | first_line)"
+          kv "Node.js" "$(node --version 2>&1 | first_line)"
+          kv "npm" "$(npm --version 2>&1 | first_line)"
+          kv "Node binary" "$(command -v node)"
+          kv "Git" "$(git --version 2>&1 | first_line)"
+
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$sdk" ] && [ -d /usr/local/lib/android/sdk ]; then sdk=/usr/local/lib/android/sdk; fi
+          kv "ANDROID_HOME" "${ANDROID_HOME:-unset}"
+          kv "ANDROID_SDK_ROOT" "${ANDROID_SDK_ROOT:-unset}"
+          if [ -n "$sdk" ] && [ -d "$sdk" ]; then
+            kv "Android SDK location" "$sdk"
+            for part in platforms build-tools cmdline-tools ndk system-images platform-tools; do
+              if [ -d "$sdk/$part" ]; then
+                kv "SDK $part" "$(ls -1 "$sdk/$part" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')"
+              fi
+            done
+            for tool in sdkmanager avdmanager adb emulator; do
+              tool_path="$(command -v "$tool" 2>/dev/null)"
+              if [ -z "$tool_path" ] && [ -x "$sdk/cmdline-tools/latest/bin/$tool" ]; then tool_path="$sdk/cmdline-tools/latest/bin/$tool"; fi
+              if [ -z "$tool_path" ] && [ -x "$sdk/platform-tools/$tool" ]; then tool_path="$sdk/platform-tools/$tool"; fi
+              kv "Android tool $tool" "${tool_path:-not found}"
+            done
+            sub "Android SDK directory listing"
+            code "$(ls -1 "$sdk" 2>/dev/null | head -20)"
+          else
+            kv "Android SDK" "not detected"
+          fi
+
+          if command -v docker >/dev/null 2>&1; then
+            kv "Docker CLI" "$(docker --version 2>&1 | first_line)"
+            kv "Docker daemon" "$(docker info --format '{{.ServerVersion}} ({{.OperatingSystem}}), storage driver {{.Driver}}' 2>&1 | first_line)"
+            kv "Docker Compose" "$(docker compose version 2>&1 | first_line)"
+            kv "Can run containers without sudo" "$(docker ps >/dev/null 2>&1 && echo 'yes (docker ps succeeded)' || echo 'no (docker ps failed)')"
+          else
+            kv "Docker" "not found"
+          fi
+
+      - name: Environment capabilities
+        run: |
+          set +e
+          export LC_ALL=C
+          source "$LIB"
+          sec "Environment capabilities"
+
+          sub "Privileges"
+          kv "Current identity" "$(id)"
+          kv "Running as root" "$([ "$(id -u)" -eq 0 ] && echo yes || echo no)"
+          if command -v sudo >/dev/null 2>&1; then
+            kv "sudo binary" "$(command -v sudo)"
+            if sudo -n true 2>/dev/null; then
+              kv "Passwordless sudo" "available (sudo -n true succeeded)"
+            else
+              kv "Passwordless sudo" "not available without a password"
+            fi
+          else
+            kv "sudo" "not installed"
+          fi
+
+          sub "Package managers"
+          found=""
+          for pm in apt apt-get dpkg snap flatpak yum dnf pacman zypper apk pip pip3 npm yarn pnpm cargo go gem brew; do
+            if command -v "$pm" >/dev/null 2>&1; then
+              found="$found $pm"
+              kv "$pm" "$(timeout 5 "$pm" --version 2>&1 | first_line)"
+            fi
+          done
+          kv "Detected package managers" "${found:-none}"
+
+          sub "Internet connectivity"
+          if getent hosts github.com >/dev/null 2>&1; then
+            kv "DNS lookup github.com" "$(getent hosts github.com | head -1 | awk '{print $1}')"
+          else
+            kv "DNS lookup github.com" "failed"
+          fi
+          for url in https://github.com https://api.github.com https://registry.npmjs.org https://pypi.org https://dl.google.com/android/repository/repository2-1.xml; do
+            result="$(curl -sS -o /dev/null -w 'HTTP %{http_code}, %{time_total}s, remote %{remote_ip}' --max-time 20 "$url" 2>&1)"
+            kv "Reach $url" "$result"
+          done
+
+          sub "Relevant preinstalled development tools"
+          printf '\n| Tool | Version (first line) | Path |\n|---|---|---|\n' >> "$REPORT"
+          for t in gcc g++ clang make cmake ninja pkg-config go rustc cargo ruby perl php dotnet swift kotlinc aapt aapt2 apksigner zipalign d8 mvn sqlite3 jq yq tree tmux vim nano zip unzip xz 7z ffmpeg convert gs pdftotext redis-server nginx psql mysql gh kubectl helm terraform protoc shellcheck; do
+            tool_path="$(command -v "$t" 2>/dev/null)"
+            [ -n "$tool_path" ] || continue
+            ver="$(timeout 5 "$t" --version 2>&1 | first_line)"
+            if [ -z "$ver" ]; then ver="$(timeout 5 "$t" -version 2>&1 | first_line)"; fi
+            printf '| `%s` | %s | `%s` |\n' "$t" "${ver:-present}" "$tool_path" >> "$REPORT"
+          done
+          printf '\n' >> "$REPORT"
+
+      - name: "Performance: CPU benchmark"
+        run: |
+          set +e
+          export LC_ALL=C
+          source "$LIB"
+          sec "Performance snapshot"
+          sub "CPU benchmark (pure Python, no downloads)"
+          python3 - <<'PY' > "$RUNNER_TEMP/cpu-bench.txt" 2>&1
+          import os
+          import time
+
+          def sieve(n):
+              s = bytearray(b'\x01') * (n + 1)
+              s[0:2] = b'\x00\x00'
+              i = 2
+              while i * i <= n:
+                  if s[i]:
+                      s[i * i:n + 1:i] = b'\x00' * (((n - i * i) // i) + 1)
+                  i += 1
+              return sum(s)
+
+          cpus = os.cpu_count() or 1
+          print(f"CPUs reported by OS: {cpus}")
+
+          times = []
+          for run in range(3):
+              t = time.perf_counter()
+              primes = sieve(2_000_000)
+              d = time.perf_counter() - t
+              times.append(d)
+              print(f"single-thread run {run + 1}: sieve(2,000,000) -> {primes:,} primes in {d:.3f} s")
+          best = min(times)
+          print(f"single-thread best: {best:.3f} s ({2_000_000 / best / 1e6:.2f} M numbers/s)")
+
+          t = time.perf_counter()
+          sieve(1_500_000)
+          single = time.perf_counter() - t
+          print(f"reference single process sieve(1,500,000): {single:.3f} s")
+
+          if cpus > 1:
+              try:
+                  import multiprocessing as mp
+                  ctx = mp.get_context("fork")
+                  t = time.perf_counter()
+                  with ctx.Pool(cpus) as pool:
+                      results = pool.map(sieve, [1_500_000] * cpus)
+                  wall = time.perf_counter() - t
+                  done = sum(1 for _ in results)
+                  speedup = cpus * single / wall
+                  print(f"{cpus} parallel processes: {done} x sieve(1,500,000) in {wall:.3f} s wall")
+                  print(f"throughput vs one process: {speedup:.2f}x of {cpus} possible ({speedup / cpus * 100:.0f}% scaling efficiency)")
+              except Exception as exc:  # noqa: BLE001
+                  print(f"multi-core test skipped: {exc}")
+          else:
+              print("multi-core test skipped (1 CPU)")
+          PY
+          code "$(cat "$RUNNER_TEMP/cpu-bench.txt")"
+
+      - name: "Performance: memory allocation test"
+        run: |
+          set +e
+          export LC_ALL=C
+          source "$LIB"
+          sub "Memory allocation test (pure Python, no downloads)"
+          python3 - <<'PY' > "$RUNNER_TEMP/mem-bench.txt" 2>&1
+          import resource
+          import time
+          import zlib
+
+          chunk = 8 * 1024 * 1024
+          blocks_n = 64  # 512 MiB total
+          total_mib = blocks_n * chunk / 1048576
+
+          t = time.perf_counter()
+          blocks = [bytearray(b'\xa5') * chunk for _ in range(blocks_n)]
+          write_s = time.perf_counter() - t
+          print(f"allocated + filled {blocks_n} x 8 MiB = {total_mib:.0f} MiB in {write_s:.3f} s -> {total_mib / write_s:.0f} MiB/s")
+
+          t = time.perf_counter()
+          crc = 0
+          for block in blocks:
+              crc = zlib.crc32(block, crc)
+          read_s = time.perf_counter() - t
+          print(f"scanned the same memory (CRC32) in {read_s:.3f} s -> {total_mib / read_s:.0f} MiB/s (crc={crc & 0xffffffff:#010x})")
+          del blocks
+
+          rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+          print(f"peak resident memory of the test process: {rss:.0f} MiB")
+
+          t = time.perf_counter()
+          big = bytearray(1024 ** 3)
+          big[0] = 1
+          big[-1] = 2
+          big_s = time.perf_counter() - t
+          print(f"single 1 GiB allocation + touch: {big_s:.3f} s")
+          del big
+          PY
+          code "$(cat "$RUNNER_TEMP/mem-bench.txt")"
+
+      - name: "Performance: disk read/write test"
+        run: |
+          set +e
+          export LC_ALL=C
+          source "$LIB"
+          sub "Disk read/write test (temporary file in \$RUNNER_TEMP, removed afterwards)"
+
+          test_file="$RUNNER_TEMP/recon-disk-test.bin"
+          size_mb=512
+
+          write_out="$(dd if=/dev/zero of="$test_file" bs=1M count=$size_mb conv=fdatasync 2>&1)"
+          kv "Sequential write (${size_mb} MiB, bs=1M, fdatasync)" "$(printf '%s\n' "$write_out" | tail -1)"
+
+          read_out="$(dd if="$test_file" of=/dev/null bs=1M iflag=direct 2>&1)"
+          if printf '%s' "$read_out" | grep -q 'copied'; then
+            kv "Sequential read (${size_mb} MiB, bs=1M, direct I/O)" "$(printf '%s\n' "$read_out" | tail -1)"
+          else
+            read_out="$(dd if="$test_file" of=/dev/null bs=1M 2>&1)"
+            kv "Sequential read (${size_mb} MiB, bs=1M, page cache — direct I/O refused)" "$(printf '%s\n' "$read_out" | tail -1)"
+          fi
+
+          small_out="$(dd if="$test_file" of=/dev/null bs=4k iflag=direct count=8192 2>&1)"
+          if printf '%s' "$small_out" | grep -q 'copied'; then
+            kv "4 KiB block read, 8192 blocks (direct I/O)" "$(printf '%s\n' "$small_out" | tail -1)"
+          else
+            kv "4 KiB block read" "direct I/O refused: $(printf '%s\n' "$small_out" | tail -1)"
+          fi
+
+          rm -f "$test_file"
+          kv "Cleanup" "removed $test_file"
+
+          sub "Free space after the test"
+          code "$(df -h "$RUNNER_TEMP" | head -2)"
+
+      - name: Publish report to logs and job summary
+        run: |
+          set +e
+          export LC_ALL=C
+          source "$LIB"
+          sec "Notes"
+          kv "Packages installed by this workflow" "none"
+          kv "Repository files modified" "none (no checkout performed)"
+          kv "External actions used" "none (plain shell only)"
+          kv "Finished (UTC)" "$(date -u '+%Y-%m-%d %H:%M:%S')"
+
+          echo ""
+          echo "============ RUNNER RECON REPORT ============"
+          cat "$REPORT"
+          echo "============ END OF REPORT ================="
+          cat "$REPORT" >> "$GITHUB_STEP_SUMMARY"
