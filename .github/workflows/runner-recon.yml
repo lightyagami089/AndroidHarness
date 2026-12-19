@@ -132,6 +132,52 @@ jobs:
           sub "/etc/os-release"
           code "$(cat /etc/os-release)"
 
+      - name: Runner image, CPU frequency, filesystem and shell
+        run: |
+          set +e
+          export LC_ALL=C
+          source "$LIB"
+          sec "Runner image, CPU frequency, filesystem, shell and environment"
+
+          kv "GitHub runner image ID (ImageOS)" "${ImageOS:-unset}"
+          kv "GitHub runner image version (ImageVersion)" "${ImageVersion:-unset}"
+          kv "Tool cache (RUNNER_TOOL_CACHE)" "${RUNNER_TOOL_CACHE:-unset}"
+
+          sub "CPU frequency"
+          cpu_mhz="$(lscpu | awk -F': +' '/^CPU MHz:/{print $2; exit}')"
+          [ -n "$cpu_mhz" ] || cpu_mhz="$(awk -F': ' '/^cpu MHz/{print $2; exit}' /proc/cpuinfo)"
+          kv "Current CPU frequency (MHz)" "${cpu_mhz:-not reported}"
+          kv "CPU max MHz" "$(lscpu | awk -F': +' '/^CPU max MHz:/{print $2; exit}' | sed 's/^$/not reported/')"
+          kv "CPU min MHz" "$(lscpu | awk -F': +' '/^CPU min MHz:/{print $2; exit}' | sed 's/^$/not reported/')"
+          kv "BogoMIPS" "$(lscpu | awk -F': +' '/^BogoMIPS:/{print $2; exit}' | sed 's/^$/not reported/')"
+          kv "Hypervisor vendor (lscpu)" "$(lscpu | awk -F': +' '/^Hypervisor vendor:/{print $2; exit}' | sed 's/^$/not reported/')"
+          kv "Virtualization type (lscpu)" "$(lscpu | awk -F': +' '/^Virtualization type:/{print $2; exit}' | sed 's/^$/not reported/')"
+          kv "CPU(s) list online" "$(lscpu | awk -F': +' '/^On-line CPU\(s\) list:/{print $2; exit}')"
+
+          sub "Filesystem type"
+          kv "Root filesystem type (stat -f)" "$(stat -f -c '%T' / 2>/dev/null || echo unknown)"
+          kv "Mount options for /" "$(findmnt -no FSTYPE,OPTIONS / 2>/dev/null || awk '$2=="/"{print $3", "$4}' /proc/mounts)"
+          code "$(df -T / "$RUNNER_TEMP" 2>/dev/null | head -5)"
+
+          sub "Shell environment"
+          kv "SHELL" "${SHELL:-unset}"
+          kv "Bash version (running this script)" "${BASH_VERSION:-unknown}"
+          kv "bash binary" "$(command -v bash)"
+          kv "/bin/sh target" "$(readlink -f /bin/sh 2>/dev/null || echo unknown)"
+          kv "GitHub Actions default shell for run steps" "bash --noprofile --norc -eo pipefail {0}"
+          kv "TERM" "${TERM:-unset}"
+
+          sub "Relevant environment variables (sensitive names filtered, values redacted)"
+          kv "Total environment variables" "$(env | wc -l)"
+          kv "GitHub / runner variables" "$(env | grep -E '^(CI=|GITHUB_|RUNNER_|ImageOS=|ImageVersion=)' | grep -Eiv 'token|key|secret|password|passwd|credential|auth' | sort | tr '\n' ';' | cut -c1-1800)"
+          kv "Toolchain variables" "$(env | grep -E '^(JAVA_HOME|ANDROID_HOME|ANDROID_SDK_ROOT|GRADLE|DOTNET|GOROOT|GOPATH|GEM_|RUSTUP|CARGO|SDKMAN|NODE|NVM|NPM|PYTHON|CONDA|HOMEBREW|LLVM|CC=|CXX=|PATH=)' | grep -Eiv 'token|key|secret|password|passwd|credential|auth' | sort | tr '\n' ';' | cut -c1-2600)"
+          kv "All environment variable names" "$(env | cut -d= -f1 | sort | tr '\n' ' ')"
+
+          sub "Compiler and Android tool versions (subcommand forms)"
+          kv "go version" "$(go version 2>&1 | first_line)"
+          kv "kotlinc -version" "$(kotlinc -version 2>&1 | first_line)"
+          kv "adb version" "$(adb version 2>&1 | first_line)"
+
       - name: Development environment
         run: |
           set +e
@@ -381,6 +427,44 @@ jobs:
           else
             kv "4 KiB block read" "direct I/O refused: $(printf '%s\n' "$small_out" | tail -1)"
           fi
+
+          python3 - "$test_file" <<'PY' > "$RUNNER_TEMP/rand-read.txt" 2>&1
+          import mmap
+          import os
+          import random
+          import sys
+          import time
+
+          path = sys.argv[1]
+          size = os.path.getsize(path)
+          block = 4096
+          ops = 1000
+          try:
+              fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECT", 0))
+              mode = "O_DIRECT (bypasses page cache)"
+          except OSError as exc:
+              fd = os.open(path, os.O_RDONLY)
+              mode = f"buffered (O_DIRECT unavailable: {exc})"
+          buf = mmap.mmap(-1, block)
+          random.seed(12345)
+          offsets = [random.randrange(0, size // block) * block for _ in range(ops)]
+          t = time.perf_counter()
+          try:
+              for off in offsets:
+                  os.preadv(fd, [buf], off)
+          except OSError as exc:
+              os.close(fd)
+              fd = os.open(path, os.O_RDONLY)
+              mode = f"buffered fallback ({exc})"
+              t = time.perf_counter()
+              for off in offsets:
+                  os.preadv(fd, [buf], off)
+          elapsed = time.perf_counter() - t
+          os.close(fd)
+          print(f"mode: {mode}")
+          print(f"{ops} random {block // 1024} KiB reads in {elapsed:.4f} s -> {ops / elapsed:,.0f} IOPS, {ops * block / 1048576 / elapsed:.1f} MiB/s")
+          PY
+          kv "Random 4 KiB read test" "$(tr '\n' ' ' < "$RUNNER_TEMP/rand-read.txt")"
 
           rm -f "$test_file"
           kv "Cleanup" "removed $test_file"
